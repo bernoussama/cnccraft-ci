@@ -1,8 +1,94 @@
 name: CI
-on: workflow_dispatch
+
+# Manual only. Never add push or pull_request triggers: this workflow reads a private repository.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Ref of cnccraft to test (shown publicly)
+        default: main
+        required: true
+
 permissions: {}
+
+env:
+  CARGO_TERM_COLOR: never
+
+defaults:
+  run:
+    shell: bash
+    working-directory: src
+
 jobs:
-  probe:
+  docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - run: echo ok
+      - &ci
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+      - &src
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/cnccraft
+          ref: ${{ inputs.ref }}
+          path: src
+          ssh-key: ${{ secrets.CNCCRAFT_DEPLOY_KEY }}
+          persist-credentials: false
+          show-progress: false
+      - run: ../ci/run.sh docs python3 tools/check_doc_freshness.py
+      - &encrypt
+        name: encrypt logs
+        if: always()
+        working-directory: .
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p logs
+          tar -czf - logs | openssl smime -encrypt -binary -aes-256-cbc -outform DER -out logs.p7m "$GITHUB_WORKSPACE/ci/logs.pem"
+      - &upload
+        name: upload encrypted logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ github.job }}-${{ runner.os }}
+          path: ${{ runner.temp }}/logs.p7m
+          retention-days: 3
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - *ci
+      - *src
+      - name: toolchain
+        run: ../ci/run.sh toolchain rustup toolchain install stable --component clippy,rustfmt
+      - name: system deps
+        if: runner.os == 'Linux'
+        run: ../ci/run.sh deps bash -c 'sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config'
+      - name: fmt
+        run: ../ci/run.sh fmt cargo +stable fmt --all --check
+      - name: clippy
+        run: ../ci/run.sh clippy cargo +stable clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: ../ci/run.sh test cargo +stable test --workspace
+      - *encrypt
+      - *upload
+
+  fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *ci
+      - *src
+      - name: generate fixtures
+        run: ../ci/run.sh generate bash -ec 'for f in tools/gen_*_fixtures.py; do python3 "$f"; done'
+      - name: fixtures unchanged
+        run: ../ci/run.sh drift bash -ec 'd=$(git status --porcelain crates/*/tests/fixtures); test -z "$d" || { echo "$d"; git diff; exit 1; }'
+      - *encrypt
+      - *upload
